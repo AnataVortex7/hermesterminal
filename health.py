@@ -54,16 +54,17 @@ def cg_mem():
     """(working_set_bytes, limit_bytes_or_None, source) from the cgroup, or (None, None, 'processes')"""
     cur = rd("/sys/fs/cgroup/memory.current")
     if cur is not None:                                   # cgroup v2
-        mx, stat, key, src = rd("/sys/fs/cgroup/memory.max"), rd("/sys/fs/cgroup/memory.stat") or "", "inactive_file", "cgroup-v2"
+        mx, stat, key, src = rd("/sys/fs/cgroup/memory.max"), rd("/sys/fs/cgroup/memory.stat") or "", ("inactive_file", "active_file"), "cgroup-v2"
     else:                                                 # cgroup v1
         cur = rd("/sys/fs/cgroup/memory/memory.usage_in_bytes")
         if cur is None:
             return None, None, "processes"
         mx, stat, key, src = (rd("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
-                              rd("/sys/fs/cgroup/memory/memory.stat") or "", "total_inactive_file", "cgroup-v1")
+                              rd("/sys/fs/cgroup/memory/memory.stat") or "", ("total_inactive_file", "total_active_file"), "cgroup-v1")
     used = int(cur)
     for line in stat.splitlines():
-        if line.startswith(key + " "):
+        k = line.split(" ", 1)[0]
+        if k in key:                                      # same formula as oomguard.py: page cache (inactive+active file) is not "used"
             used -= int(line.split()[1])
     try:
         limit = int(mx)

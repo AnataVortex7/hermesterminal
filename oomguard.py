@@ -1,11 +1,21 @@
 #!/usr/bin/env python3
-"""OOM guard: when free RAM (of the cgroup limit) drops below OOM_FREE_PCT (default 8%),
-instantly SIGKILL the biggest non-protected process and tell whoever ran it
-(message is written to the victim's stderr/stdout, i.e. back down the SSH session)."""
-import os, sys, time, json, signal
+"""OOM guard v2: when free RAM (of the cgroup limit) drops below OOM_FREE_PCT, SIGKILL the biggest
+non-protected process and tell whoever ran it (message goes down the victim's stderr/stdout, i.e. the SSH session).
 
-FREE_PCT = float(os.environ.get("OOM_FREE_PCT", 10))
-POLL = float(os.environ.get("OOM_POLL_MS", 25)) / 1000
+Why v2 reacts faster WITHOUT using more CPU/RAM:
+  * the fast loop reads only memory.current (1 tiny pread). memory.stat (page-cache subtraction) is read
+    only when memory.current is already above the trigger (current is an upper bound of "used").
+  * adaptive sleep: far from the trigger -> sleeps long (cheap), close to it -> polls every OOM_POLL_MS (default 3 ms).
+    sleep = headroom / OOM_RATE_MB (assumed worst-case allocation speed), clamped to [OOM_POLL_MS, OOM_MAX_POLL_MS].
+  * after a kill there is no fixed 150 ms nap: it re-checks every 2 ms and kills the next biggest at once if still above trigger.
+  * a process killed <1 s ago that is still dying is skipped, so the NEXT biggest is killed (old code did nothing for 2 s).
+  * lag_ms in the kill record = how late the guard woke up. Big lag (>100 ms) means the container's CPU quota throttled the guard."""
+import os, sys, time, signal, gc
+
+FREE_PCT = float(os.environ.get("OOM_FREE_PCT", 5))
+MIN_S = float(os.environ.get("OOM_POLL_MS", 3)) / 1000
+MAX_S = float(os.environ.get("OOM_MAX_POLL_MS", 100)) / 1000
+RATE = float(os.environ.get("OOM_RATE_MB", 3000)) * 1048576       # assumed worst-case allocation speed, bytes/s
 STATE = os.environ.get("OOM_STATE", "/run/oomguard.json")
 PIDFILE = os.environ.get("OOM_PIDFILE", "/run/oomguard.pid")
 LOG = os.environ.get("OOM_LOG", "/var/log/oomguard.log")
@@ -20,14 +30,13 @@ def rd(p):
         with open(p) as f: return f.read()
     except Exception: return None
 
-V2 = os.path.exists("/sys/fs/cgroup/memory.current")
-if V2:
+if os.path.exists("/sys/fs/cgroup/memory.current"):
     CUR, STAT, MAX = "/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.stat", "/sys/fs/cgroup/memory.max"
-    KEYS = (b"inactive_file ", b"active_file ")
+    KEYS = (b"\ninactive_file ", b"\nactive_file ")
 elif os.path.exists("/sys/fs/cgroup/memory/memory.usage_in_bytes"):
     CUR, STAT, MAX = ("/sys/fs/cgroup/memory/memory.usage_in_bytes", "/sys/fs/cgroup/memory/memory.stat",
                       "/sys/fs/cgroup/memory/memory.limit_in_bytes")
-    KEYS = (b"total_inactive_file ", b"total_active_file ")
+    KEYS = (b"\ntotal_inactive_file ", b"\ntotal_active_file ")
 else:
     CUR = None
 
@@ -44,24 +53,37 @@ def limit():
     except Exception: pass
     return 512 * 1048576
 
+def rss_list():
+    """[(rss_bytes, pid)] biggest first."""
+    out = []
+    for e in os.scandir("/proc"):
+        n = e.name
+        if n.isdigit():
+            try:
+                fd = os.open(f"/proc/{n}/statm", os.O_RDONLY)
+                try: s = os.read(fd, 128)
+                finally: os.close(fd)
+                out.append((int(s.split()[1]) * PAGE, int(n)))
+            except Exception: pass
+    out.sort(reverse=True)
+    return out
+
 if CUR:
     fc, fs = os.open(CUR, os.O_RDONLY), os.open(STAT, os.O_RDONLY)
-    def used():
-        cur = int(os.pread(fc, 64, 0))
-        for line in os.pread(fs, 32768, 0).split(b"\n"):
-            for k in KEYS:
-                if line.startswith(k): cur -= int(line[len(k):])
-        return cur
+    def raw():                       # upper bound of "used" (includes page cache): one tiny pread
+        return int(os.pread(fc, 32, 0))
+    def cache():                     # reclaimable page cache; only read when raw() is already above the trigger
+        d, n = os.pread(fs, 16384, 0), 0
+        for k in KEYS:
+            i = d.find(k)
+            if i >= 0:
+                j = d.find(b"\n", i + 1)
+                n += int(d[i + len(k): j if j >= 0 else None])
+        return n
 else:
-    def used():                      # no cgroup visible: sum of this container's own processes (PID namespace)
-        tot = 0
-        for p in os.listdir("/proc"):
-            if p.isdigit():
-                st = rd(f"/proc/{p}/statm")
-                if st:
-                    try: tot += int(st.split()[1]) * PAGE
-                    except Exception: pass
-        return tot
+    MIN_S = max(MIN_S, 0.05)         # no cgroup: /proc scan is costly, never poll faster than 50 ms
+    def raw(): return sum(r for r, _ in rss_list())
+    def cache(): return 0
 
 def ppid(pid):
     s = rd(f"/proc/{pid}/stat")
@@ -71,7 +93,7 @@ def ppid(pid):
 def comm(pid): return (rd(f"/proc/{pid}/comm") or "").strip()
 def cmd(pid): return (rd(f"/proc/{pid}/cmdline") or "").replace("\0", " ").strip()
 
-def protected(pid, cache={}):
+def protected(pid):
     if pid in (SELF, 1): return True
     c = cmd(pid)
     return comm(pid) in PROTECT_NAMES or any(x in c for x in PROTECT_CMD)
@@ -81,21 +103,6 @@ def ancestors(pid):
     while pid > 1 and n < 12:
         out.append(pid); pid = ppid(pid); n += 1
     return out
-
-def biggest():
-    cands = []
-    for p in os.listdir("/proc"):
-        if p.isdigit():
-            s = rd(f"/proc/{p}/statm")
-            if s:
-                try: cands.append((int(s.split()[1]) * PAGE, int(p)))
-                except Exception: pass
-    cands.sort(reverse=True)
-    prot = set(ancestors(SELF))
-    for rss, pid in cands:
-        if rss and pid not in prot and not protected(pid):
-            return pid, rss
-    return None, 0
 
 def notify(pid, msg):
     data = (msg + "\r\n").encode()
@@ -114,6 +121,7 @@ def notify(pid, msg):
     return False
 
 def record(entry):
+    import json                      # lazy: keeps the idle guard ~1 MB smaller
     try:
         old = json.loads(rd(STATE) or "[]")
     except Exception: old = []
@@ -127,24 +135,32 @@ def record(entry):
 def mb(b): return f"{b / 1048576:.0f} MB"
 
 def main():
-    for path, val in (("/proc/self/oom_score_adj", "-1000"),):
-        try: open(path, "w").write(val)
-        except Exception: pass
+    try: open("/proc/self/oom_score_adj", "w").write("-1000")
+    except Exception: pass
     try: os.nice(-10)
     except Exception: pass
     try: open(PIDFILE, "w").write(str(SELF))
     except Exception: pass
-    lim, tick, recent = limit(), 0, {}
-    trigger = lambda: lim * (1 - FREE_PCT / 100)
-    print(f"oomguard: limit {mb(lim)}, kill when free < {FREE_PCT}% (used > {mb(trigger())}), poll {POLL*1000:.0f}ms", flush=True)
+    lim, lim_at, recent, lagmax, lag_at = limit(), time.monotonic(), {}, 0.0, time.monotonic()
+    trig = lim * (1 - FREE_PCT / 100)
+    print(f"oomguard v2: limit {mb(lim)}, kill when free < {FREE_PCT}% (used > {mb(trig)}), "
+          f"poll {MIN_S*1000:.0f}-{MAX_S*1000:.0f} ms adaptive", flush=True)
+    gc.collect(); gc.freeze(); gc.disable()          # no GC pauses; the loop allocates no cycles
+    sleep, mono = time.sleep, time.monotonic
+
+    def measure():
+        r = raw()
+        return r - cache() if r > trig else r
+
     while True:
-        tick += 1
-        if tick % 200 == 0: lim = limit()
-        try: u = used()
-        except Exception: time.sleep(1); continue
-        if u > trigger():
-            pid, rss = biggest()
-            if pid and recent.get(pid, 0) < time.time() - 2:
+        try: u = measure()
+        except Exception: sleep(1); continue
+        if u > trig:
+            now = time.time()
+            prot, killed = set(ancestors(SELF)), False
+            for rss, pid in rss_list():
+                if not rss: break
+                if pid in prot or recent.get(pid, 0) > now - 1 or protected(pid): continue
                 name, c = comm(pid), cmd(pid)
                 free = max(lim - u, 0)
                 msg = (f"[OOMGUARD] RAM almost full: only {mb(free)} ({free / lim * 100:.1f}%) free of {mb(lim)}. "
@@ -153,13 +169,29 @@ def main():
                 ok = notify(pid, msg)
                 try: os.kill(pid, signal.SIGKILL)
                 except Exception: pass
-                recent[pid] = time.time()
+                recent[pid] = now
                 record({"t": time.strftime("%Y-%m-%d %H:%M:%S"), "pid": pid, "name": name, "cmd": c[:200],
-                        "rss": rss, "free_pct": round(free / lim * 100, 1), "notified": ok})
-                print(msg, flush=True)
-                time.sleep(0.15)
+                        "rss": rss, "free_pct": round(free / lim * 100, 1), "notified": ok,
+                        "lag_ms": round(lagmax * 1000)})
+                print(msg + f" [guard lag {lagmax*1000:.0f} ms]", flush=True)
+                killed = True
+                break
+            if not killed:
+                sleep(0.02)                              # nothing killable right now: don't spin
                 continue
-        time.sleep(POLL)
+            end = mono() + 0.2                           # wait for the memory to come back, re-check every 2 ms
+            while mono() < end:
+                sleep(0.002)
+                try:
+                    if measure() <= trig: break
+                except Exception: break
+            for p in [p for p, t in recent.items() if t < now - 5]: del recent[p]
+            continue
+        s = (trig - u) / RATE
+        s = MIN_S if s < MIN_S else MAX_S if s > MAX_S else s
+        t0 = mono(); sleep(s); lag = mono() - t0 - s
+        if lag > lagmax or mono() - lag_at > 30: lagmax, lag_at = max(lag, 0.0), mono()
+        if mono() - lim_at > 5: lim, lim_at = limit(), mono(); trig = lim * (1 - FREE_PCT / 100)
 
 if __name__ == "__main__":
     main()
