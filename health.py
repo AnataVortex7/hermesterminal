@@ -1,4 +1,6 @@
-"""Single public server: /health -> 'ok' (self-ping), / -> read-only dashboard, /api -> JSON. No shell, no write endpoints.
+"""Single public server: /health -> 'ok' (self-ping), / -> read-only dashboard, /api -> JSON, /<port>/ -> auto port proxy,
+and the token-protected remote access that works WITHOUT Tailscale: /ssh (WebSocket tunnel to sshd), /exec (HTTP command runner for
+assistants/scripts), /ssh-client (the tiny client for the tunnel). Everything except the dashboard/health needs SSH_TOKEN.
 
 Shows ONLY this container's plan allotment (cgroup) - never the host machine:
   CPU  = cgroup cpu.stat vs the vCPU quota        RAM = cgroup working set (page cache excluded) vs the cgroup limit
@@ -7,7 +9,7 @@ Limits that cannot be read from inside can be set: CPU_LIMIT (vCPU), RAM_LIMIT_M
 (defaults when nothing is visible: 0.1 vCPU / 512 MB / 15 GB, same as the hermes repo).
 Sampling runs only while somebody views "/" or "/api" (idle cost ~0); /health never wakes it."""
 import os, re, json, time, shutil, threading, subprocess, urllib.request
-import socket, select, http.client, hmac, hashlib, base64
+import socket, select, http.client, hmac, hashlib, base64, signal, struct
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", 10000))
@@ -32,14 +34,16 @@ def rd(p):
         return None
 
 def redact(c):
-    c = re.sub(r"(?i)(authkey|token|password|passwd|secret|key)(=|\s+)\S+", r"\1=***", c)
-    return re.sub(r"tskey-\S+", "***", c)
+    c = re.sub(r"(?i)(authkey|token|password|passwd|secret|key)(\s*[=:]\s*|\s+)\S+", r"\1=***", c)
+    return re.sub(r"(tskey-|bk_tok_)\S+", "***", c)
 
 # ---------------- keep-alive self-ping (3s timeout, 5s gap) ----------------
 def keepalive():
     url = os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL")
+    if not url and os.environ.get("KOYEB_PUBLIC_DOMAIN"):
+        url = "https://" + os.environ["KOYEB_PUBLIC_DOMAIN"]
     if not url:
-        print("keepalive: no PUBLIC_URL / RENDER_EXTERNAL_URL, self-ping disabled", flush=True)
+        print("keepalive: no PUBLIC_URL / RENDER_EXTERNAL_URL / KOYEB_PUBLIC_DOMAIN, self-ping disabled", flush=True)
         return
     url = url.rstrip("/") + "/health"
     while True:
@@ -215,6 +219,115 @@ def listening_ports():
                     pass
     return sorted(x for x in out if x not in BLOCK)
 
+# ---------------- public remote access: /ssh (WebSocket -> sshd), /exec (HTTP), /ssh-client ----------------
+# Works with or without Tailscale. sshd itself only listens on 127.0.0.1, this token is the gate.
+SSHD_PORT = int(os.environ.get("SSHD_PORT", 2222) or 2222)
+SSH_PUBLIC = (os.environ.get("SSH_PUBLIC", "1") or "1").lower() not in ("0", "false", "no", "off")
+EXEC_MAX_S = envf("EXEC_MAX_SECONDS", 3600)
+EXEC_MAX_OUT = int(envf("EXEC_MAX_OUT_KB", 1024)) * 1024
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+def load_ssh_token():
+    t = (os.environ.get("SSH_TOKEN") or os.environ.get("PROXY_PASSWORD") or "").strip()
+    if t or not SSH_PUBLIC:
+        return t
+    path = os.environ.get("SSH_TOKEN_FILE", "/var/lib/hermes/ssh-token")
+    try:
+        t = open(path).read().strip()
+        if t:
+            return t
+    except Exception:
+        pass
+    t = base64.urlsafe_b64encode(os.urandom(24)).decode().rstrip("=")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(t)
+        os.chmod(path, 0o600)
+    except Exception:
+        pass
+    print(f"SSH_TOKEN was not set -> generated one: {t}   (set the SSH_TOKEN env var to choose your own)", flush=True)
+    return t
+
+SSH_TOKEN = load_ssh_token()
+FAIL_TIMES = []
+
+def ws_frame(op, payload=b""):            # server -> client: not masked
+    n = len(payload)
+    if n < 126:
+        head = bytes([0x80 | op, n])
+    elif n < 65536:
+        head = bytes([0x80 | op, 126]) + struct.pack(">H", n)
+    else:
+        head = bytes([0x80 | op, 127]) + struct.pack(">Q", n)
+    return head + payload
+
+def ws_unmask(data, key):
+    n = len(data)
+    if not n:
+        return data
+    k = (key * (n // 4 + 1))[:n]
+    return (int.from_bytes(data, "big") ^ int.from_bytes(k, "big")).to_bytes(n, "big")
+
+def ws_parse(buf):
+    """client -> server frames (masked). -> ([(opcode, payload)], rest)"""
+    out = []
+    while len(buf) >= 2:
+        op, ln, i = buf[0] & 0x0F, buf[1] & 0x7F, 2
+        if ln == 126:
+            if len(buf) < 4: break
+            ln, i = struct.unpack(">H", buf[2:4])[0], 4
+        elif ln == 127:
+            if len(buf) < 10: break
+            ln, i = struct.unpack(">Q", buf[2:10])[0], 10
+        masked = bool(buf[1] & 0x80)
+        need = i + (4 if masked else 0) + ln
+        if len(buf) < need: break
+        payload = buf[need - ln:need]
+        if masked:
+            payload = ws_unmask(payload, buf[i:i + 4])
+        out.append((op, payload))
+        buf = buf[need:]
+    return out, buf
+
+def run_command(cmd, timeout, cwd):
+    """bash -lc <cmd> in its own session; output (stdout+stderr) is capped so a chatty command cannot eat the RAM"""
+    t0 = time.time()
+    p = subprocess.Popen(["bash", "-lc", cmd], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         start_new_session=True, env=dict(os.environ, HOME="/root", TERM="dumb"))
+    buf, flags = bytearray(), {"trunc": False}
+    def reader():
+        fd = p.stdout.fileno()
+        while True:
+            try:
+                d = os.read(fd, 65536)
+            except OSError:
+                break
+            if not d:
+                break
+            room = EXEC_MAX_OUT - len(buf)
+            if room > 0:
+                buf.extend(d[:room])
+            if len(d) > room:
+                flags["trunc"] = True
+    th = threading.Thread(target=reader, daemon=True)
+    th.start()
+    timed = False
+    try:
+        rc = p.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed = True
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except Exception:
+            p.kill()
+        rc = p.wait()
+    th.join(2)                                    # a background child that kept the pipe open must not block the answer
+    if rc < 0:
+        rc = 128 - rc                             # killed by signal N -> shell convention 128+N (OOM guard kill = 137)
+    return {"rc": rc, "output": bytes(buf).decode("utf-8", "replace"), "timed_out": timed,
+            "truncated": flags["trunc"], "seconds": round(time.time() - t0, 2)}
+
 # ---------------- sampler (runs only while the dashboard is being watched) ----------------
 S = {"data": None, "last_view": 0.0}
 
@@ -277,6 +390,7 @@ def sampler():
                 "disk": DISK["used"], "disk_total": DISK.get("total", DISK_LIMIT), "disk_at": DISK["at"],
                 "src": mem_src, "ts": ts, "nproc": len(pr), "guard": g_alive, "kills": kills,
                 "top_cpu": top, "top_mem": top_mem, "alerts": alerts, "ports": listening_ports(), "backup": json.loads(rd("/run/hermes-backup.json") or "null"),
+                "pubssh": bool(SSH_PUBLIC and SSH_TOKEN),
             }
         prev = cur
         time.sleep(INTERVAL)
@@ -320,7 +434,8 @@ async function tick(){
    card('Disk',dp,d.disk_at?mb(d.disk)+' / '+mb(d.disk_total):'measuring…')+
    `<div class=c><b>Tailscale</b><span class="${d.ts.state=='Running'?'ok':''}">${d.ts.state}</span><br>${d.nproc} processes</div>`;
   $('cards').innerHTML+='<div class=c><b>Open ports (public URL)</b>'+(d.ports.length?d.ports.map(p=>'<a href="/'+p+'/" target=_blank>/'+p+'/</a>').join(' &nbsp; '):'none yet')+'</div>';
-  if(d.backup&&d.backup.state!='disabled'){const b=d.backup;$('cards').innerHTML+='<div class=c><b>Backup (rclone)</b>'+b.state+(b.last_ok?' · last ok '+b.last_ok:'')+'<br>'+b.units+' units, '+b.uploaded+' uploaded last cycle'+(b.pending&&b.pending.length?'<br>restore pending: '+b.pending.length:'')+(b.last_error?'<br>'+b.last_error:'')+'</div>'}
+  if(d.backup&&d.backup.state!='disabled'){const b=d.backup;$('cards').innerHTML+='<div class=c><b>Backup (telegram)</b>'+(b.name?b.name+' · ':'')+b.state+(b.last_ok?' · last ok '+b.last_ok:'')+'<br>'+b.units+' units, '+b.uploaded+' uploaded last cycle'+(b.pending&&b.pending.length?'<br>restore pending: '+b.pending.length:'')+(b.last_error?'<br>'+b.last_error:'')+'</div>'}
+  $('cards').innerHTML+='<div class=c><b>Public SSH</b>'+(d.pubssh?'on · <a href="/ssh-client">/ssh-client</a> · POST /exec':'off')+'</div>';
   rows($('tc'),d.top_cpu);rows($('tm'),d.top_mem);
   $('gh').textContent='OOM guard: '+(d.guard?'active':'NOT RUNNING')+(d.kills.length?' · recent kills':' · no kills yet');
   const k=$('tk');k.innerHTML='';d.kills.forEach(x=>{const r=k.insertRow();[x.t,x.pid,x.name,mb(x.rss),x.free_pct+'% free',x.cmd].forEach(v=>{r.insertCell().textContent=v})});
@@ -529,7 +644,118 @@ class H(BaseHTTPRequestHandler):
         finally:
             up.close()
 
+    # ---- token check for /ssh and /exec ----
+    def token_ok(self):
+        if not SSH_TOKEN:
+            return False
+        cand = [self.headers.get("X-Ssh-Token", "")]
+        a = self.headers.get("Authorization", "")
+        if a.lower().startswith("bearer "):
+            cand.append(a[7:].strip())
+        elif a.lower().startswith("basic "):
+            try:
+                cand.append(base64.b64decode(a[6:]).decode("utf-8", "replace").split(":", 1)[-1])
+            except Exception:
+                pass
+        if any(c and hmac.compare_digest(c.encode(), SSH_TOKEN.encode()) for c in cand):
+            return True
+        now = time.time()
+        FAIL_TIMES[:] = [t for t in FAIL_TIMES if now - t < 60] + [now]
+        time.sleep(1 + min(len(FAIL_TIMES) / 5, 8))     # brute force costs time, the owner (right token) never waits
+        return False
+
+    def ssh_tunnel(self):
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        if self.headers.get("Upgrade", "").lower() != "websocket" or not key:
+            return self.reply(400, "WebSocket required. Get the client: GET /ssh-client")
+        if not self.token_ok():
+            return self.reply(401, "bad or missing token (header X-Ssh-Token)")
+        try:
+            up = socket.create_connection(("127.0.0.1", SSHD_PORT), timeout=5)
+        except OSError as e:
+            return self.reply(502, f"sshd is not running on 127.0.0.1:{SSHD_PORT} ({e})")
+        up.settimeout(None)
+        cl = self.connection
+        accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+        cl.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {accept}\r\n\r\n").encode())
+        self.close_connection = True
+        cl.settimeout(None)
+        buf = b""
+        try:
+            while True:
+                rs, _, _ = select.select([cl, up], [], [], 20)
+                if not rs:
+                    cl.sendall(ws_frame(0x9))            # keeps idle tunnels alive through the platform's proxy
+                    continue
+                for s in rs:
+                    if s is up:
+                        d = up.recv(32768)
+                        if not d:
+                            cl.sendall(ws_frame(0x8))
+                            return
+                        cl.sendall(ws_frame(0x2, d))
+                    else:
+                        d = cl.recv(65536)
+                        if not d:
+                            return
+                        buf += d
+                        frames, buf = ws_parse(buf)
+                        if len(buf) > 4 << 20:
+                            return
+                        for op, payload in frames:
+                            if op in (0x0, 0x1, 0x2):
+                                up.sendall(payload)
+                            elif op == 0x8:
+                                cl.sendall(ws_frame(0x8))
+                                return
+                            elif op == 0x9:
+                                cl.sendall(ws_frame(0xA, payload))
+        except OSError:
+            pass
+        finally:
+            up.close()
+
+    def exec_cmd(self):
+        if self.command != "POST":
+            return self.reply(405, 'POST /exec with header X-Ssh-Token and JSON {"cmd": "...", "timeout": 120, "cwd": "/root"} '
+                                   "(or a plain-text body = the command). Answer: JSON {rc, output, timed_out, truncated}.")
+        if not self.token_ok():
+            return self.reply(401, "bad or missing token (header X-Ssh-Token)")
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 1 << 20:
+            return self.reply(413, "command too large")
+        body = self.rfile.read(n).decode("utf-8", "replace") if n else ""
+        cmd, timeout, cwd = body, 120.0, "/root"
+        if body.lstrip().startswith("{"):
+            try:
+                j = json.loads(body)
+                cmd, cwd = str(j.get("cmd") or ""), str(j.get("cwd") or "/root")
+                timeout = float(j.get("timeout") or 120)
+            except Exception:
+                return self.reply(400, "invalid JSON")
+        if not cmd.strip():
+            return self.reply(400, "empty cmd")
+        timeout = max(1.0, min(timeout, EXEC_MAX_S))
+        if not os.path.isdir(cwd):
+            cwd = "/"
+        self.reply(200, json.dumps(run_command(cmd, timeout, cwd)), "application/json")
+
+    def special(self, p):
+        if p == "/ssh-client":
+            try:
+                body = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "wsssh.py"), "rb").read()
+            except Exception:
+                return self.reply(404, "client not found")
+            return self.reply(200, body, "text/x-python; charset=utf-8")
+        if not SSH_PUBLIC or not SSH_TOKEN:
+            return self.reply(404, "public ssh is disabled (SSH_PUBLIC=0)")
+        return self.ssh_tunnel() if p == "/ssh" else self.exec_cmd()
+
     def handle_any(self):
+        p0 = self.path.split("?")[0]
+        if p0 in ("/ssh", "/exec", "/ssh-client"):
+            return self.special(p0)
         rt = self.route()
         if rt[0] in ("redirect", "proxy", "down") and not self.authed():
             return self.reply(401, "Password required (username: anything, password: PROXY_PASSWORD)",
