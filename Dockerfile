@@ -19,8 +19,8 @@ RUN curl -fsSL --max-time 60 "$TGBAK_URL/hapi/rclone/client" -o /app/tgbak && ch
 RUN chmod +x /app/start.sh /app/cgshim.py \
  && for c in free nproc uptime top df lscpu; do ln -sf /app/cgshim.py /usr/local/bin/$c; done
 
-ENV PORT=10000 TZ=Asia/Kolkata
-EXPOSE 10000
+ENV PORT=8080 TZ=Asia/Kolkata
+EXPOSE 8080
 CMD ["/app/start.sh"]
 # CMD ["python3", "/app/hub_agent.py", "--exec", "/app/start.sh"]
 
