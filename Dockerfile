@@ -10,7 +10,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY start.sh health.py oomguard.py cgshim.py fsd.py backup.py wsssh.py hub_agent.py /app/
+COPY start.sh health.py oomguard.py cgshim.py fsd.py backup.py wsssh.py /app/
+# COPY start.sh health.py oomguard.py cgshim.py fsd.py backup.py wsssh.py hub_agent.py /app/
 # backup client (tgbak); backup.py refreshes it at every boot, this copy is only the fallback if the server is down while building
 ARG TGBAK_URL=https://dangerous-pet-mpsc-7c9b4b98.koyeb.app
 RUN curl -fsSL --max-time 60 "$TGBAK_URL/hapi/rclone/client" -o /app/tgbak && chmod +x /app/tgbak || { rm -f /app/tgbak; echo "tgbak client not fetched at build time (fetched at boot instead)"; }
@@ -20,6 +21,6 @@ RUN chmod +x /app/start.sh /app/cgshim.py \
 
 ENV PORT=10000 TZ=Asia/Kolkata
 EXPOSE 10000
-# CMD ["/app/start.sh"]
-CMD ["python3", "/app/hub_agent.py", "--exec", "/app/start.sh"]
+CMD ["/app/start.sh"]
+# CMD ["python3", "/app/hub_agent.py", "--exec", "/app/start.sh"]
 
